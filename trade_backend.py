@@ -1,61 +1,142 @@
 import random as r
+import json
+import uuid
 
 # --------------------------------------------------------------------------------------------
 # SHIP STATE
 # --------------------------------------------------------------------------------------------
 
-ship = {
-    "name": "Beowulf",
-    "class": "Free Trader",
-    "position": (27, 5),
-    "jump": 2,
-    "tons": 200,
-    "fuel": 44,
-    "armed": True,
-    "crew": 4,
-    "staterooms": 8,
-    "cargo_capacity": 100,
-    "cargo_used": 0,
-    "credits": 500000,
-    "maintenance": 2500,
-    "mortgage": 20000
+STATE = {
+    "ship": {
+        "name": "Beowulf",
+        "class": "Free Trader",
+        "tech_level": 12,
+        "position": (27, 5),
+        "jump": 2,
+        "tons": 200,
+        "fuel": 44,
+        "armed": True,
+        "crew": 4,
+        "berths": 16,
+        "berths_used": 4,
+        "low_berths": 4,
+        "low_berths_used": 0,
+        "cargo_capacity": 100,
+        "cargo_used": 0,
+        "credits": 500000,
+        "maintenance": 2500,
+        "mortgage": 20000
+    },
+
+    "crew": {
+        "broker_skill": 2,
+        "carouse_skill": 3,
+        "streetwise_skill": 1,
+        "steward_skill": 1,
+        "medic_skill": 2,
+        "naval_rank": 2,
+        "scout_rank": 2,
+        "soc_dm": 1,
+        "crew_wages": 30000
+    },
+
+    "financials": {
+        "mortgage_due": 0,
+        "derelict_months_mort": 0,
+        "maintenance_due": 0,
+        "derelict_months_maint": 0,
+        "crew_wages_due": 0,
+        "derelict_months_crew": 0,
+    },
+
+    "cargo": [],
+    "contracts": [],
+    "passengers": [],
+    "cargo_reservations": [],
+    "current_week": 1,
+
+    "caches": {
+        "market": {},
+        "sell_matrix": {},
+        "traffic_dm": {},
+        "freight": {},
+        "mail": {},
+        "passenger_dm": {},
+        "passengers": {}
+    }
 }
 
-crew = {
-    "broker_skill": 2,
-    "carouse_skill": 3,
-    "streetwise_skill": 1,
-    "steward_skill": 1,
-    "naval_rank": 2,
-    "scout_rank": 2,
-    "soc_dm": 1,
-    "crew_wages": 30000
-}
+def S(): return STATE["ship"]
+def C(): return STATE["crew"]
+def F(): return STATE["financials"]
+def G(): return STATE["cargo"]
+def N(): return STATE["contracts"]
+def P(): return STATE["passengers"]
+def R(): return STATE["cargo_reservations"]
+def CACHE(): return STATE["caches"]
 
-financials = {
-    "mortgage_due": 0,
-    "derelict_months_mort": 0,
-    "maintenance_due": 0,
-    "derelict_months_maint": 0,
-    "crew_wages_due": 0,
-    "derelict_months_crew": 0,
-}
+# --------------------------------------------------------------------------------------------
+# SAVE / LOAD
+# --------------------------------------------------------------------------------------------
 
-cargo = []
+def save_game(filename="save.json"):
+    with open(filename, "w") as f:
+        json.dump(STATE, f, indent=2)
 
-current_week = 1  # abstract time counter
+def load_game(filename="save.json"):
+    global STATE
+
+    with open(filename, "r") as f:
+        STATE = json.load(f)
+
+    STATE["ship"]["position"] = tuple(STATE["ship"]["position"])
+
+def make_key(*args):
+    return "|".join(str(a) for a in args)
+
+# --------------------------------------------------------------------------------------------
+# CARGO CONTROL
+# --------------------------------------------------------------------------------------------
+
+def recalc_cargo_used():
+    reserved = sum(r.get("tons", 0) for r in S().get("cargo_reservations", []))
+    cargo = sum(i.get("tons", 0) for i in STATE["cargo"])
+    S()["cargo_used"] = reserved + cargo
+
+
+def reserve_cargo(contract_type, tons, contract_id):
+    S().setdefault("cargo_reservations", [])
+    S()["cargo_reservations"].append({
+        "type": contract_type,
+        "tons": tons,
+        "contract_id": contract_id
+    })
+    recalc_cargo_used()
+
+
+def release_cargo(contract_id):
+    S()["cargo_reservations"] = [
+        r for r in S().get("cargo_reservations", [])
+        if r["contract_id"] != contract_id
+    ]
+    recalc_cargo_used()
 
 # --------------------------------------------------------------------------------------------
 # TIME CONTROL
 # --------------------------------------------------------------------------------------------
 
 def advance_week():
-    global current_week
+    STATE["current_week"] += 1
 
-    current_week += 1
     weekly_fuel_burn()
+    clear_market_caches()
+    weekly_market_generator()
 
-    if current_week % 4 == 0:
+    for p in STATE["passengers"]:
+        p["weeks_in_transit"] = p.get("weeks_in_transit", 0)
+        p["weeks_in_transit"] += 1
+
+    if STATE["current_week"] % 4 == 0:
         process_monthly_accrual()
         pay_expenses()
         accrue_dereliction()
@@ -65,44 +146,61 @@ def wait_in_system():
     return "A Week passes in-system."
 
 def process_monthly_accrual():
-    financials["mortgage_due"] += ship["mortgage"]
-    financials["maintenance_due"] += ship["maintenance"]
-    financials["crew_wages_due"] += crew["crew_wages"]
+    F()["mortgage_due"] += S()["mortgage"]
+    F()["maintenance_due"] += S()["maintenance"]
+    F()["crew_wages_due"] += C()["crew_wages"]
+
+def accrue_dereliction():
+    if F()["mortgage_due"]:
+        F()["derelict_months_mort"] += 1
+    else:
+        F()["derelict_months_mort"] = 0
+
+    if F()["maintenance_due"]:
+        F()["derelict_months_maint"] += 1
+    else:
+        F()["derelict_months_maint"] = 0
+
+    if F()["crew_wages_due"]:
+        F()["derelict_months_crew"] += 1
+    else:
+        F()["derelict_months_crew"] = 0
 
 def pay_expenses():
     total = (
-        financials["mortgage_due"] + 
-        financials["maintenance_due"] + 
-        financials["crew_wages_due"]
-        )
-    
-    if ship["credits"] < total:
-        return "Insufficient credits to pay all obligations."
-    
-    ship["credits"] -= total
+        F()["mortgage_due"] +
+        F()["maintenance_due"] +
+        F()["crew_wages_due"]
+    )
 
-    financials["mortgage_due"] = 0
-    financials["maintenance_due"] = 0
-    financials["crew_wages_due"] = 0
-    financials["derelict_months_mort"] = 0
-    financials["derelict_months_maint"] = 0
-    financials["derelict_months_crew"] = 0
+    if S()["credits"] < total:
+        return "Insufficient credits."
 
-    return f"Paid all expenses: Cr{total}"
+    S()["credits"] -= total
 
-def accrue_dereliction():
-    if financials["mortgage_due"] > 0:
-        financials["derelict_months_mort"] += 1
-    else:
-        financials["derelict_months_mort"] = 0
-    if financials["maintenance_due"] > 0:
-        financials["derelict_months_maint"] += 1
-    else:
-        financials["derelict_months_maint"] = 0
-    if financials["crew_wages_due"] > 0:
-        financials["derelict_months_crew"] += 1
-    else:
-        financials["derelict_months_crew"] = 0
+    F()["mortgage_due"] = 0
+    F()["maintenance_due"] = 0
+    F()["crew_wages_due"] = 0
+
+    F()["derelict_months_mort"] = 0
+    F()["derelict_months_maint"] = 0
+    F()["derelict_months_crew"] = 0
+
+    return f"Paid Cr{total}"
+
+def clear_market_caches():
+    CACHE()["market"] = {}
+    CACHE()["sell_matrix"] = {}
+    CACHE()["traffic_dm"] = {}
+    CACHE()["freight"] = {}
+    CACHE()["mail"] = {}
+
+def weekly_market_generator():
+    get_current_market()
+    get_sell_matrix()
+    generate_traffic_dm(hex_map[S()["position"]], STATE["current_week"])
+    generate_cargo(hex_map[S()["position"]], STATE["current_week"])
+    check_mail_available(hex_map[S()["position"]], C(), S(), STATE["current_week"])
 
 # --------------------------------------------------------------------------------------------
 # FINANCIAL CONTROLS
@@ -115,11 +213,13 @@ def accrue_dereliction():
 # --------------------------------------------------------------------------------------------
 
 def weekly_fuel_burn():
-    ship["fuel"] -= ship["tons"] * 0.005
+    burn = S()["tons"] * 0.005
+    S()["fuel"] = max(0, S()["fuel"] - burn)
 
 def jump_fuel_burn(destination):
-    distance = hex_distance(ship["position"], destination)
-    ship["fuel"] -= ship["tons"] * .1 * distance
+    distance = hex_distance(S()["position"], destination)
+    burn = S()["tons"] * 0.1 * distance
+    S()["fuel"] = max(0, S()["fuel"] - burn)
 
 # --------------------------------------------------------------------------------------------
 # HEX LOGIC
@@ -143,30 +243,34 @@ def get_reachable_systems():
 
     for coords, system in hex_map.items():
         if system:
-            d = hex_distance(ship["position"], coords)
-            if d <= ship["jump"]:
+            d = hex_distance(S()["position"], coords)
+            if d <= S()["jump"]:
                 results.append((coords, system, d))
 
     return results
 
 
 def jump_to(destination):
-    global current_week
-
     if destination not in hex_map:
         return "Invalid destination."
 
-    distance = hex_distance(ship["position"], destination)
+    distance = hex_distance(S()["position"], destination)
 
-    if distance > ship["jump"]:
+    if distance > S()["jump"]:
         return "Out of range."
 
+    required = S()["tons"] * 0.1 * distance
+    if S()["fuel"] < required:
+        return "Insufficient fuel."
+    
     jump_fuel_burn(destination)
-    ship["position"] = destination
-    
+    S()["position"] = destination
+
     advance_week()
-    
-    return f"Arrived at {hex_map[destination]["name"]}"
+    delivered_freight = deliver_freight()
+    delivered_mail = deliver_mail()
+
+    return f"Arrived at {hex_map[destination]['name']}"
 
 def get_systems_within_range(origin, max_range):
     results = []
@@ -184,19 +288,12 @@ def get_systems_within_range(origin, max_range):
 # DICE ROLLS
 # --------------------------------------------------------------------------------------------
 
-def roll_d6():
-    return r.randint(1, 6)
-
-def roll_2d6():
-    return r.randint(1, 6) + r.randint(1, 6)
-
-def roll_3d6():
-    return r.randint(1, 6) + r.randint(1, 6) + r.randint(1, 6)
+def roll_d6(): return r.randint(1, 6)
+def roll_2d6(): return roll_d6() + roll_d6()
+def roll_3d6(): return roll_d6() + roll_d6() + roll_d6()
 
 def roll_d66():
-    tens = r.randint(1, 6)
-    ones = r.randint(1, 6)
-    return f"{tens}{ones}"
+    return f"{r.randint(1,6)}{r.randint(1,6)}"
 
 def roll_supply(index):
     if index in ("11", "12", "13"):
@@ -284,99 +381,69 @@ def generate_market(system, week):
     return market
 
 def get_current_market():
-    system = hex_map[ship["position"]]
-    key = (system["name"], current_week)
+    system = hex_map[S()["position"]]
+    key = make_key(system["name"], STATE["current_week"])
 
-    if key in market_cache:
-        return market_cache[key]
-    
-    market = generate_market(system, current_week)
-    market_cache[key] = market
+    if key in CACHE()["market"]:
+        return CACHE()["market"][key]
 
+    market = generate_market(system, STATE["current_week"])
+    CACHE()["market"][key] = market
     return market
 
 def get_sell_matrix():
-    system = hex_map[ship["position"]]
-    key = (system["name"], current_week)
+    system = hex_map[S()["position"]]
+    key = make_key(system["name"], STATE["current_week"])
 
-    if key in sell_matrix_cache:
-        return sell_matrix_cache[key]
-    
+    if key in CACHE()["sell_matrix"]:
+        return CACHE()["sell_matrix"][key]
+
     matrix = {}
 
     for g in trade_goods:
-
         price_roll = roll_3d6()
 
-        buy_mod = 0
-        sell_mod = 0
-
+        buy_mod = sell_mod = 0
         for code in system["trade_codes"]:
             buy_mod += g.get("purchase_mod", {}).get(code, 0)
             sell_mod += g.get("sale_mod", {}).get(code, 0)
-        
-        unit_price = compute_sell_price(
-            g["base_price"],
-            crew["broker_skill"],
-            buy_mod,
-            sell_mod,
-            price_roll
-        )
 
         matrix[g["name"]] = {
-            "base_price": g["base_price"],
-            "price_roll": price_roll,
-            "buy_mod": buy_mod,
-            "sell_mod": sell_mod,
-            "unit_price": unit_price
-
+            "unit_price": compute_sell_price(
+                g["base_price"],
+                C()["broker_skill"],
+                buy_mod,
+                sell_mod,
+                price_roll
+            )
         }
-    sell_matrix_cache[key] = matrix
 
+    CACHE()["sell_matrix"][key] = matrix
     return matrix
-
-market_cache = {}
-sell_matrix_cache = {}
 
 # --------------------------------------------------------------------------------------------
 # PRICE MODEL
 # --------------------------------------------------------------------------------------------
 
 def compute_buy_price(base_price, broker_skill, buy_mod, sell_mod, price_roll):
-
     roll = price_roll + broker_skill + buy_mod - sell_mod
 
-    if roll < 0:
-        price = base_price * 2
-    elif roll == 0:
-        price = base_price * 1.75
-    elif roll == 1:
-        price = base_price * 1.5
-    elif roll == 2:
-        price = base_price * 1.35
-    elif 2 < roll < 23:
-        price = base_price * (0.30 + (0.05 * (22 - roll)))
-    else:
-        price = base_price * 0.25
-
-    return price
+    if roll < 0: return base_price * 2
+    if roll == 0: return base_price * 1.75
+    if roll == 1: return base_price * 1.5
+    if roll == 2: return base_price * 1.35
+    if 2 < roll < 23:
+        return base_price * (0.30 + (0.05 * (22 - roll)))
+    return base_price * 0.25
 
 def compute_sell_price(base_price, broker_skill, buy_mod, sell_mod, price_roll):
-
     roll = price_roll + broker_skill - buy_mod + sell_mod
 
-    if roll < 0:
-        price = base_price * 0.3
-    elif roll == 0:
-        price = base_price * 0.4
-    elif 0 < roll < 11:
-        price = base_price * (0.4 + (0.05 * roll))
-    elif 10 < roll < 23:
-        price = base_price * (0.45 + (0.05 * roll))
-    else:
-        price = base_price * 1.6
-
-    return price
+    if roll < 0: return base_price * 0.3
+    if roll == 0: return base_price * 0.4
+    if roll < 11: return base_price * (0.4 + (0.05 * roll))
+    if roll < 23: return base_price * (0.45 + (0.05 * roll))
+    return base_price * 1.6
 
 # --------------------------------------------------------------------------------------------
 # TRADE INTERFACE
@@ -390,7 +457,7 @@ def get_available_goods():
 
         price = compute_buy_price(
             data["base_price"],
-            crew["broker_skill"],
+            C()["broker_skill"],
             data["buy_mod"],
             data["sell_mod"],
             data["price_roll"]
@@ -404,57 +471,53 @@ def get_available_goods():
 
     return goods
 
-def buy_good(good_name, tons):
+def buy_good(name, tons):
     market = get_current_market()
 
-    if good_name not in market:
-        return "Good not available in this system."
-    
-    data = market[good_name]
+    if name not in market:
+        return "Not available."
 
-    if tons <= 0:
-        return "Invalid tonnage."
-    
-    if tons > data["tons"]:
-        return "Not enough supply in market."
-    
-    if ship["cargo_used"] + tons > ship["cargo_capacity"]:
-        return "Insufficient cargo space."
-    
-    unit_price = compute_buy_price(
+    data = market[name]
+
+    if tons <= 0 or tons > data["tons"]:
+        return "Invalid quantity."
+
+    if S()["cargo_used"] + tons > S()["cargo_capacity"]:
+        return "No cargo space."
+
+    price = compute_buy_price(
         data["base_price"],
-        crew["broker_skill"],
+        C()["broker_skill"],
         data["buy_mod"],
         data["sell_mod"],
         data["price_roll"]
     )
 
-    total_cost = unit_price * tons
+    cost = price * tons
 
-    if ship["credits"] < total_cost:
+    if S()["credits"] < cost:
         return "Insufficient credits."
-    
-    ship["credits"] -= total_cost
-    ship["cargo_used"] += tons
-    market[good_name]["tons"] -= tons
-            
-    cargo.append({
-        "name": good_name,
+
+    S()["credits"] -= cost
+    reserve_cargo(name, tons, str(uuid.uuid4()))
+    data["tons"] -= tons
+
+    G().append({
+        "name": name,
         "tons": tons,
-        "unit_price": unit_price,
-        "origin_system": ship["position"],
-        "week_acquired": current_week
+        "unit_price": price,
+        "week": STATE["current_week"]
     })
 
-    return f"Purchased {tons} tons of {good_name} at Cr{unit_price:.2f}/ton (total Cr{total_cost:.2f})"
+    return f"Bought {tons}t {name}"
 
 def generate_cargo_manifest():
-    system = hex_map[ship["position"]]
+    system = hex_map[S()["position"]]
     sell_matrix = get_sell_matrix()
 
     manifest = []
 
-    for item in cargo:
+    for item in G():
         name = item["name"]
 
         if name not in sell_matrix:
@@ -471,52 +534,56 @@ def generate_cargo_manifest():
 
     return manifest
 
-def sell_good(good_name, tons):
-    system = hex_map[ship["position"]]
-    sell_matrix = get_sell_matrix()
+def sell_good(name, tons):
+    matrix = get_sell_matrix()
 
-    if good_name not in sell_matrix:
-        return "This good cannot be sold here."
-    
-    for item in cargo:
-        if item["name"] == good_name:
+    if name not in matrix:
+        return "Cannot sell here."
+
+    for item in G():
+        if item["name"] == name:
             break
-
     else:
-        return "You do not have this good."
-    
-    if tons <= 0:
-        return "Invalid tonnage."
-    
-    if tons > item["tons"]:
-        return "Not enough cargo."
-    
-    unit_price = sell_matrix[good_name]["unit_price"]
-    total_gain = unit_price * tons
+        return "No cargo."
+
+    if tons <= 0 or tons > item["tons"]:
+        return "Invalid amount."
+
+    revenue = matrix[name]["unit_price"] * tons
 
     item["tons"] -= tons
-    ship["credits"] += total_gain
-    ship["cargo_used"] -= tons
+    S()["credits"] += revenue
+
+    # FIX: release proportional reservation safely
+    for r in list(S().get("cargo_reservations", [])):
+        if r.get("type") == name:
+            remaining = r["tons"] - tons
+            if remaining <= 0:
+                S()["cargo_reservations"].remove(r)
+            else:
+                r["tons"] = remaining
+            break
 
     if item["tons"] == 0:
-        cargo.remove(item)
+        G().remove(item)
 
-    return f"Sold {tons}t of {good_name} for Cr{total_gain:.0f}"
+    return f"Sold {tons}t {name}"
 
 # --------------------------------------------------------------------------------------------
-# FREIGHT
+# FREIGHT/MAIL
 # --------------------------------------------------------------------------------------------
 
 def generate_traffic_dm(system, current_week):
-    key = (system["name"], current_week)
+    cache = CACHE()["traffic_dm"]
+    key = make_key(system["name"], current_week)
 
-    if key in traffic_dm_cache:
-        return traffic_dm_cache[key]
-    
+    if key in cache:
+        return cache[key]
+
     uwp = system["uwp"]
     trade = system["trade_codes"]
 
-    crew_effect = max(crew["broker_skill"], crew["streetwise_skill"])
+    crew_effect = max(C()["broker_skill"], C()["streetwise_skill"])
     crew_effect += roll_2d6()
     crew_dm = 8 - crew_effect
 
@@ -531,17 +598,14 @@ def generate_traffic_dm(system, current_week):
     else:
         pop_effect = 0
 
-    starport = uwp[0]
-
     starport_effect = {
         "A": 2,
         "B": 1,
         "E": -1,
         "X": -3
-    }.get(starport, 0)
+    }.get(uwp[0], 0)
 
     tech = uwp[8]
-
     if tech in ("8", "9", "A", "B", "C", "D", "E", "F", "G"):
         tech_effect = 2
     elif tech == "7":
@@ -557,18 +621,16 @@ def generate_traffic_dm(system, current_week):
 
     dm = crew_dm + pop_effect + starport_effect + tech_effect + zone_effect
 
-    traffic_dm_cache[key] = dm
+    cache[key] = dm
     return dm
 
-traffic_dm_cache = {}
-
 def generate_cargo(system, current_week):
+    cache = CACHE()["freight"]
+    key = make_key(system["name"], current_week)
 
-    key = (system["name"], current_week)
+    if key in cache:
+        return cache[key]
 
-    if key in freight_cache:
-        return freight_cache[key]
-    
     dm = generate_traffic_dm(system, current_week)
 
     freight = {
@@ -577,7 +639,7 @@ def generate_cargo(system, current_week):
         "major": generate_cargo_by_tier(system, current_week, dm, "major")
     }
 
-    freight_cache[key] = freight
+    cache[key] = freight
     return freight
 
 cargo_tiers = {
@@ -629,7 +691,7 @@ def generate_cargo_by_tier(system, current_week, dm, tier):
     first_roll = roll_2d6() + dm + config["dm_mod"]
     count = compute_cargo_count(first_roll)
 
-    nearby = get_systems_within_range(ship["position"], 6)
+    nearby = get_systems_within_range(S()["position"], 6)
     if not nearby:
         return []
 
@@ -650,8 +712,6 @@ def generate_cargo_by_tier(system, current_week, dm, tier):
         })
 
     return cargo_lots
-
-freight_cache = {}
 
 def traffic_to_mail_dm(traffic_dm):
     if traffic_dm <= -10:
@@ -685,32 +745,465 @@ def compute_mail_dm(system, crew, ship, traffic_dm):
     return dm
 
 def check_mail_available(system, crew, ship, current_week):
-    key = (system["name"], current_week, "mail")
+    cache = CACHE()["mail"]
+    key = make_key(system["name"], current_week)
 
-    if key in mail_cache:
-        return mail_cache[key]
+    if key in cache:
+        return cache[key]
 
     traffic_dm = generate_traffic_dm(system, current_week)
     mail_dm = compute_mail_dm(system, crew, ship, traffic_dm)
 
+    nearby = get_systems_within_range(S()["position"], 6)
+    if not nearby:
+        result = {"available": False}
+        cache[key] = result
+        return result
+
     roll = roll_2d6() + mail_dm
 
     if roll >= 12:
+        dest_coords, dest_system = r.choice(nearby)
         containers = roll_d6()
+
         result = {
             "available": True,
             "containers": containers,
             "tons": containers * 5,
             "pay_per_container": 25000,
-            "total_pay": containers * 25000
+            "total_pay": containers * 25000,
+            "origin": system["name"],
+            "destination": dest_system["name"],
+            "destination_coords": dest_coords,
+            "week": current_week
         }
     else:
         result = {"available": False}
 
-    mail_cache[key] = result
+    cache[key] = result
     return result
 
-mail_cache = {}
+FREIGHT_RATES = {
+    1: 1000,
+    2: 1600,
+    3: 3000,
+    4: 7000,
+    5: 7700,
+    6: 86000
+}
+
+def accept_freight(lot):
+    distance = hex_distance(S()["position"], lot["destination_coords"])
+
+    if distance not in FREIGHT_RATES:
+        return "Invalid route."
+
+    tons = lot["tons"]
+
+    if S()["cargo_used"] + tons > S()["cargo_capacity"]:
+        return "Not enough cargo space."
+
+    contract_id = str(uuid.uuid4())
+
+    contract = {
+        "contract_id": contract_id,
+        "type": "freight",
+        "origin": lot["origin"],
+        "destination": lot["destination"],
+        "destination_coords": lot["destination_coords"],
+        "tons": tons,
+        "rate": FREIGHT_RATES[distance],
+        "accepted_week": STATE["current_week"],
+        "base_value": tons * FREIGHT_RATES[distance],
+        "status": "in_transit"
+    }
+
+    STATE["contracts"].append(contract)
+    reserve_cargo("freight", tons, contract_id)
+
+    return f"Accepted {tons}t freight to {lot['destination']}"
+
+def deliver_freight():
+    delivered = []
+
+    for contract in STATE["contracts"]:
+        if contract["type"] != "freight":
+            continue
+
+        if contract["destination_coords"] != S()["position"]:
+            continue
+
+        weeks_elapsed = STATE["current_week"] - contract["accepted_week"]
+
+        value = compute_freight_value(contract, weeks_elapsed)
+
+        S()["credits"] += value
+        release_cargo(contract["contract_id"])
+
+        contract["status"] = "delivered"
+        contract["final_value"] = value
+
+        delivered.append(contract)
+
+    # remove delivered
+    STATE["contracts"] = [c for c in STATE["contracts"] if c["status"] != "delivered"]
+
+    return delivered
+
+def compute_freight_value(contract, weeks_elapsed):
+    base = contract["base_value"]
+
+    if weeks_elapsed <= 4:
+        return base
+
+    extra_weeks = weeks_elapsed - 4
+
+    value = base
+    for _ in range(extra_weeks):
+        value *= 0.75
+
+    return int(value)
+
+MAIL_RATE = 25000
+
+def accept_mail(mail_offer):
+    if not mail_offer.get("available"):
+        return "No mail available."
+
+    tons = mail_offer["tons"]
+
+    if S()["cargo_used"] + tons > S()["cargo_capacity"]:
+        return "Not enough cargo space."
+
+    contract_id = str(uuid.uuid4())
+
+    contract = {
+        "contract_id": contract_id,
+        "type": "mail",
+        "origin": mail_offer["origin"],
+        "destination": mail_offer["destination"],
+        "destination_coords": mail_offer["destination_coords"],
+        "tons": tons,
+        "rate": MAIL_RATE,
+        "accepted_week": STATE["current_week"],
+        "base_value": tons * MAIL_RATE,
+        "status": "in_transit"
+    }
+
+    STATE["contracts"].append(contract)
+    reserve_cargo("mail", tons, contract_id)
+
+    return f"Accepted {tons}t mail to {mail_offer['destination']}"
+
+def deliver_mail():
+    delivered = []
+
+    for contract in STATE["contracts"]:
+        if contract["type"] != "mail":
+            continue
+
+        if contract["destination_coords"] != S()["position"]:
+            continue
+
+        weeks_elapsed = STATE["current_week"] - contract["accepted_week"]
+
+        value = compute_mail_value(contract, weeks_elapsed)
+
+        S()["credits"] += value
+        release_cargo(contract["contract_id"])
+
+        contract["status"] = "delivered"
+        contract["final_value"] = value
+
+        delivered.append(contract)
+
+    STATE["contracts"] = [c for c in STATE["contracts"] if c["status"] != "delivered"]
+
+    return delivered
+
+def compute_mail_value(contract, weeks_elapsed):
+    base = contract["base_value"]
+
+    if weeks_elapsed <= 2:
+        return base
+
+    extra = weeks_elapsed - 2
+    value = base * (0.5 ** extra)
+
+    return int(value)
+
+# --------------------------------------------------------------------------------------------
+# PASSENGERS
+# --------------------------------------------------------------------------------------------
+
+def generate_passenger_dm(system, current_week):
+    cache = CACHE()["passenger_dm"]
+    key = make_key(system["name"], current_week)
+
+    if key in cache:
+        return cache[key]
+
+    uwp = system["uwp"]
+    trade = system["trade_codes"]
+
+    crew_effect = max(C()["broker_skill"], C()["streetwise_skill"])
+    crew_effect += roll_2d6()
+    crew_dm = 8 - crew_effect
+
+    pop_digit = uwp[4]
+
+    if pop_digit in ("1", "0"):
+        pop_effect = -4
+    elif pop_digit in ("6", "7"):
+        pop_effect = 1
+    elif pop_digit in ("8", "9", "A"):
+        pop_effect = 3
+    else:
+        pop_effect = 0
+
+    starport_effect = {
+        "A": 2,
+        "B": 1,
+        "E": -1,
+        "X": -3
+    }.get(uwp[0], 0)
+
+    zone_effect = 0
+    if "Rz" in trade:
+        zone_effect = -4
+    elif "Az" in trade:
+        zone_effect = 1
+
+    dm = crew_dm + pop_effect + starport_effect + zone_effect
+
+    cache[key] = dm
+    return dm
+
+def generate_passengers(system, current_week):
+    cache = CACHE()["passengers"]
+    key = make_key(system["name"], current_week)
+
+    if key in cache:
+        return cache[key]
+
+    dm = generate_passenger_dm(system, current_week)
+
+    freight = {
+        "high": generate_passenger_by_tier(system, current_week, dm, "high"),
+        "middle": generate_passenger_by_tier(system, current_week, dm, "middle"),
+        "basic": generate_passenger_by_tier(system, current_week, dm, "basic"),
+        "low": generate_passenger_by_tier(system, current_week, dm, "low")
+    }
+
+    cache[key] = freight
+    return freight
+
+passenger_tiers = {
+    "low": {
+        "dm_mod": 1,
+        "label": "Low Passage"
+    },
+    "basic": {
+        "dm_mod": 0,
+        "label": "Basic Passage"
+    },
+    "middle": {
+        "dm_mod": 0,
+        "label": "Middle Passage"
+    },
+    "high": {
+        "dm_mod": -4,
+        "label": "High Passage"
+    }
+}
+
+def compute_passenger_count(first_roll):
+    if first_roll <= 1:
+        return 0
+    elif first_roll <= 3:
+        return roll_d6()
+    elif first_roll <= 6:
+        return roll_2d6()
+    elif first_roll <= 10:
+        return roll_3d6()
+    elif first_roll <= 13:
+        return roll_d6() + roll_3d6()
+    elif first_roll <= 15:
+        return roll_2d6() + roll_3d6()
+    elif first_roll == 16:
+        return roll_3d6() + roll_3d6()
+    elif first_roll == 17:
+        return roll_d6() + roll_3d6() + roll_3d6()
+    elif first_roll == 18:
+        return roll_2d6() + roll_3d6() + roll_3d6()
+    elif first_roll == 19:
+        return roll_3d6() + roll_3d6() + roll_3d6()
+    else:
+        return roll_d6() + roll_3d6() + roll_3d6() + roll_3d6()
+    
+def generate_passenger_by_tier(system, current_week, dm, tier):
+
+    config = passenger_tiers[tier]
+
+    first_roll = roll_2d6() + dm + config["dm_mod"]
+    count = compute_passenger_count(first_roll)
+
+    nearby = get_systems_within_range(S()["position"], 6)
+    if not nearby:
+        return []
+
+    passengers = []
+
+    for i in range(count):
+        dest_coords, dest_system = r.choice(nearby)
+
+        passengers.append({
+            "class": tier,
+            "type": config["label"],
+            "tier": tier,
+            "origin": system["name"],
+            "destination": dest_system["name"],
+            "destination_coords": dest_coords,
+            "week": current_week,
+            "weeks_in_transit": 0
+        })
+
+    return passengers
+
+PASSENGER_CLASSES = {
+    "low": {
+        "rates": {
+            1: 700,
+            2: 1300,
+            3: 2200,
+            4: 4300,
+            5: 13000,
+            6: 96000
+        },
+        "baggage_tonnage": 0.25,
+        "berth_type": "low",
+        "berths_used": 0.25
+    },
+    "basic": {
+        "rates": {
+            1: 2200,
+            2: 2900,
+            3: 4400,
+            4: 8600,
+            5: 9400,
+            6: 93000
+        },
+        "baggage_tonnage": 0.25,
+        "berth_type": "stateroom",
+        "berths_used": 0.5
+    },
+    "middle": {
+        "rates": {
+            1: 6200,
+            2: 9000,
+            3: 15000,
+            4: 31000,
+            5: 34000,
+            6: 350000
+        },
+        "baggage_tonnage": 0.5,
+        "berth_type": "stateroom",
+        "berths_used": 1
+    },
+    "high": {
+        "rates": {
+            1: 8500,
+            2: 12000,
+            3: 20000,
+            4: 41000,
+            5: 45000,
+            6: 470000
+        },
+        "baggage_tonnage": 1,
+        "berth_type": "stateroom",
+        "berths_used": 2
+    }
+}
+
+def available_staterooms():
+    return S()["berths"] - S()["berths_used"]
+
+def board_passenger(p):
+    cls = PASSENGER_CLASSES[p["class"]]
+
+    # STATEROOM PASSENGERS
+    if cls["berth_type"] == "stateroom":
+        required = cls["berths_used"]
+
+        if S()["berths_used"] + required > S()["berths"]:
+            return "No stateroom space."
+
+        S()["berths_used"] += required
+        p["storage"] = "stateroom"
+
+    # LOW PASSENGERS CAN USE CARGO HOLD
+    elif p["class"] == "low":
+        group_size = p.get("group_size", 1)
+
+        passengers_per_2tons = 4
+        required_tons = int((group_size / passengers_per_2tons) * 2)
+
+        if S()["cargo_used"] + required_tons > S()["cargo_capacity"]:
+            return "No cargo space."
+
+        contract_id = str(uuid.uuid4())
+        reserve_cargo("passenger_low", required_tons, contract_id)
+        p["contract_id"] = contract_id
+        p["storage"] = "cargo_hold"
+        p["cargo_tons_reserved"] = required_tons
+
+    else:
+        return "Cannot board without stateroom."
+
+    STATE["passengers"].append(p)
+    return "Boarded."
+
+def disembark_passengers():
+    arrived = []
+
+    for p in STATE["passengers"]:
+        if p["destination_coords"] != S()["position"]:
+            continue
+
+        cls = PASSENGER_CLASSES[p["class"]]
+
+        distance = hex_distance(
+            p.get("origin_coords", S()["position"]),
+            p["destination_coords"]
+        )
+        rate = cls["rates"].get(distance, cls["rates"][6])
+
+        payout = rate
+
+        # release space
+        if p.get("storage") == "stateroom":
+            S()["berths_used"] -= cls["berths_used"]
+
+        if p.get("storage") == "cargo_hold":
+            release_cargo(p["contract_id"])
+
+        # low passenger medical check
+        if p["class"] == "low":
+            medic = C().get("medic_skill", 0)
+            tl = S().get("tech_level", 8)
+
+            dm = medic + (1 if tl > 12 else 0)
+            roll = roll_2d6() + dm
+
+            if roll < 8:
+                payout *= 0.5  # or complications hook
+
+        S()["credits"] += payout
+        arrived.append(p)
+
+    STATE["passengers"] = [p for p in STATE["passengers"] if p not in arrived]
+
+    return arrived
 
 # --------------------------------------------------------------------------------------------
 # TRADE GOODS (STATIC DATA ONLY)
@@ -1008,3 +1501,16 @@ trade_goods = [
 ]
 
 goods_by_index = {g["index"]: g for g in trade_goods}
+
+def recalc_ship_load():
+    S()["berths_used"] = 0
+    S()["cargo_used"] = 0
+
+    for p in STATE["passengers"]:
+        cls = PASSENGER_CLASSES[p["class"]]
+
+        if p.get("storage") == "stateroom":
+            S()["berths_used"] += cls["berths_used"]
+
+        if p.get("storage") == "cargo_hold":
+            S()["cargo_used"] += p["cargo_tons_reserved"]
